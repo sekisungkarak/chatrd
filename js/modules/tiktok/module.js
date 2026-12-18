@@ -145,6 +145,9 @@ async function tiktokConnection() {
         window.tikfinityWebSocket = tikfinityWebSocket;
 
         tikfinityWebSocket.onopen = () => {
+            try {
+                tikfinityWebSocket.send(JSON.stringify({ type: 'subscribe', events: ['tiktok'] }));
+            } catch (e) {}
             console.debug(`[ChatRD][TikFinity] Connected to TikFinity successfully!`);
             retryCount = 0;
             errorLogged = false; 
@@ -160,9 +163,15 @@ async function tiktokConnection() {
         };
 
         tikfinityWebSocket.onmessage = (response) => {
-
-            const data = JSON.parse(response.data);
+            let data;
+            try {
+                data = JSON.parse(response.data);
+            } catch (e) {
+                return;
+            }
+            if (!data || typeof data !== 'object') return;
             const tiktokData = data.data;
+            if ((data.type && data.type !== 'tiktok') || tiktokData?.platform === 'youtube') return;
 
             console.debug(`[ChatRD][TikFinity][TikTok] ${data.event}`, data);
 

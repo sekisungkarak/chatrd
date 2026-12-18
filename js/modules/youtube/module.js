@@ -2,6 +2,7 @@
 /* YOUTUBE MODULE VARIABLES */
 /* ------------------------ */
 
+const youtubeService                    = getURLParam("youtubeService", "geseki");
 const showYoutube                       = getURLParam("showYoutube", false);
 const showYouTubeMessages               = getURLParam("showYouTubeMessages", true);
 const showYouTubeNewSubscriber          = getURLParam("showYouTubeNewSubscriber", true);
@@ -15,6 +16,16 @@ const showYouTubeJewels                 = getURLParam("showYouTubeJewels", true)
 const showYouTubeStatistics             = getURLParam("showYouTubeStatistics", true);
 
 const youtubeJewelsComboState = new Map();
+const youTubeBridgeStatus = {};
+const youTubeBridgeState = {
+    state: 'off',
+    channel: '',
+    channelId: '',
+    videoId: '',
+    title: '',
+    viewers: 0,
+    likes: 0
+};
 
 let youTubeCustomEmotes = [];
 let youTubeBTTVEmotes = [];
@@ -94,17 +105,266 @@ const youtubeMessageHandlers = {
 };
 
 
-if (showYoutube) {
+function sanitizeYouTubeAssetUrl(raw) {
+    if (typeof raw !== 'string') return '';
+    const trimmed = raw.trim();
+    if (!trimmed || /[\s"'<>]/.test(trimmed)) return '';
+    if (/^https?:\/\//i.test(trimmed) || /^data:image\//i.test(trimmed)) return trimmed;
+    return '';
+}
+
+function getYouTubeBridgeBroadcast() {
+    const id = youTubeBridgeState.videoId || youTubeBridgeState.channelId || 'live';
+    return {
+        id: id,
+        channelId: youTubeBridgeState.channelId || '',
+        title: youTubeBridgeState.title || '',
+        status: youTubeBridgeState.state === 'connected' ? 'live' : 'offline',
+        tags: []
+    };
+}
+
+function adaptYouTubeBridgeEvent(raw, options = {}) {
+    const src = (raw && typeof raw === 'object') ? raw : {};
+    const userId = String(src.userId || src.uniqueId || createRandomString(12));
+    const uniqueId = String(src.uniqueId || userId);
+    const name = String(src.nickname || uniqueId || 'YouTube User');
+    const eventId = String(src.msgId || createRandomString(24));
+    const isSponsor = Boolean(src.isMember || src.isSubscriber);
+    const isMilestone = Boolean(src.isMilestone && Number(src.months) > 0);
+    const rawMessage = String(src.comment ?? src.message ?? '');
+    const amountText = String(
+        src.formatted_amount ||
+        (src.amount != null && src.amount !== '' ? `${src.currency ? src.currency + ' ' : ''}${src.amount}` : '')
+    );
+    const stickerUrl = sanitizeYouTubeAssetUrl(src.stickerUrl || '');
+    const userUrl = (userId.startsWith('UC') && !userId.startsWith('UC_SIM_'))
+        ? `https://www.youtube.com/channel/${encodeURIComponent(userId)}`
+        : (uniqueId ? `https://www.youtube.com/@${encodeURIComponent(uniqueId.replace(/^@+/, ''))}` : '#');
+    const emotes = Array.isArray(src.emotes)
+        ? src.emotes
+            .map(e => ({
+                name: String(e?.shortcut || e?.name || e?.emoteId || ''),
+                imageUrl: sanitizeYouTubeAssetUrl(e?.imageUrl || e?.emoteImageUrl || '')
+            }))
+            .filter(e => e.name && e.imageUrl)
+        : [];
+
+    return {
+        eventId: eventId,
+        broadcast: getYouTubeBridgeBroadcast(),
+        user: {
+            id: userId,
+            name: name,
+            url: userUrl,
+            profileImageUrl: sanitizeYouTubeAssetUrl(src.profilePictureUrl || '') || 'images/youtube-default-user-pfp.jpg',
+            isSponsor: isSponsor,
+            isModerator: Boolean(src.isModerator),
+            isVerified: Boolean(src.isVerified),
+            isOwner: Boolean(src.isOwner)
+        },
+        message: options.milestoneOnlyMessage ? (isMilestone ? rawMessage : '') : rawMessage,
+        amount: amountText,
+        months: isMilestone ? Number(src.months) : 1,
+        count: Math.max(1, Math.floor(Number(src.giftCount) || 1)),
+        sticker: stickerUrl ? { imageUrl: stickerUrl } : null,
+        emotes: options.skipEmotes ? [] : emotes
+    };
+}
+
+function syncYouTubeBridgeStats() {
+    if (showPlatformStatistics == false || showYouTubeStatistics == false) return;
+    if (youTubeBridgeState.state !== 'connected') return;
+    youTubeUpdateStatistics({
+        broadcast: getYouTubeBridgeBroadcast(),
+        concurrentViewers: Math.max(0, Number(youTubeBridgeState.viewers) || 0),
+        likeCount: Math.max(0, Number(youTubeBridgeState.likes) || 0)
+    });
+}
+
+function handleYouTubeBridgeMessage(data) {
+    if (!data || typeof data !== 'object') return;
+
+    if (data.type === 'status' && data.youtube && typeof data.youtube === 'object') {
+        const yt = data.youtube;
+        const prevState = youTubeBridgeState.state;
+        const prevId = youTubeBridgeState.videoId || youTubeBridgeState.channelId || 'live';
+        if (typeof yt.channel === 'string' && yt.channel) youTubeBridgeState.channel = yt.channel;
+        if (typeof yt.channelId === 'string' && yt.channelId) youTubeBridgeState.channelId = yt.channelId;
+        if (typeof yt.videoId === 'string' && yt.videoId) youTubeBridgeState.videoId = yt.videoId;
+        if (typeof yt.title === 'string' && yt.title) youTubeBridgeState.title = yt.title;
+        if (typeof yt.viewers === 'number' && yt.viewers >= 0) youTubeBridgeState.viewers = yt.viewers;
+        if (typeof yt.likes === 'number' && yt.likes >= 0) youTubeBridgeState.likes = yt.likes;
+        youTubeBridgeState.state = String(yt.state || 'off');
+
+        if (youTubeBridgeState.state === 'connected') {
+            syncYouTubeBridgeStats();
+        } else if (prevState === 'connected') {
+            youTubeAddStatistics({ status: 'complete', id: prevId, title: youTubeBridgeState.title, tags: [] });
+        }
+        return;
+    }
+
+    const ytData = data.data;
+    if (data.type !== 'youtube' && ytData?.platform !== 'youtube') return;
+    if (!ytData || typeof ytData !== 'object') return;
+
+    console.debug(`[ChatRD][Geseki Bridge][YouTube] ${data.event}`, data);
+
+    switch (data.event) {
+        case 'roomOwner':
+            youTubeBridgeState.state = 'connected';
+            if (typeof ytData.channel === 'string' && ytData.channel) youTubeBridgeState.channel = ytData.channel;
+            if (typeof ytData.channelId === 'string' && ytData.channelId) youTubeBridgeState.channelId = ytData.channelId;
+            if (typeof ytData.videoId === 'string' && ytData.videoId) youTubeBridgeState.videoId = ytData.videoId;
+            if (typeof ytData.title === 'string' && ytData.title) youTubeBridgeState.title = ytData.title;
+            if (typeof ytData.viewers === 'number' && ytData.viewers >= 0) youTubeBridgeState.viewers = ytData.viewers;
+            if (typeof ytData.likes === 'number' && ytData.likes >= 0) youTubeBridgeState.likes = ytData.likes;
+            syncYouTubeBridgeStats();
+            break;
+        case 'roomUser':
+            if (typeof ytData.viewerCount === 'number' && ytData.viewerCount >= 0) {
+                youTubeBridgeState.state = 'connected';
+                youTubeBridgeState.viewers = ytData.viewerCount;
+                syncYouTubeBridgeStats();
+            }
+            break;
+        case 'like':
+            youTubeBridgeState.state = 'connected';
+            if (typeof ytData.totalLikes === 'number' && ytData.totalLikes >= 0) {
+                youTubeBridgeState.likes = ytData.totalLikes;
+            } else if (typeof ytData.likeCount === 'number' && ytData.likeCount > 0) {
+                youTubeBridgeState.likes = Math.max(0, Number(youTubeBridgeState.likes) || 0) + ytData.likeCount;
+            }
+            syncYouTubeBridgeStats();
+            break;
+        case 'chat':
+            youTubeChatMessage(adaptYouTubeBridgeEvent(ytData));
+            break;
+        case 'superchat':
+            youTubeSuperChatMessage(adaptYouTubeBridgeEvent(ytData));
+            break;
+        case 'supersticker':
+            youTubeSuperStickerMessage(adaptYouTubeBridgeEvent(ytData, { skipEmotes: true }));
+            break;
+        case 'membership':
+            youTubeNewSponsorMessage(adaptYouTubeBridgeEvent(ytData, { milestoneOnlyMessage: true }));
+            break;
+        case 'giftMembership':
+            youTubeGiftBombMessage(adaptYouTubeBridgeEvent(ytData, { skipEmotes: true }));
+            break;
+        case 'moderation':
+            if (ytData.userId) {
+                youTubeUserBanned({
+                    targetUser: {
+                        id: String(ytData.userId),
+                        name: String(ytData.nickname || ytData.uniqueId || ytData.userId),
+                        login: String(ytData.uniqueId || '')
+                    },
+                    moderator: { name: 'YouTube' }
+                });
+            }
+            break;
+    }
+}
+
+async function youtubeConnection() {
+    const bridgeWebSocketURL = 'ws://localhost:47800/';
+    const reconnectDelay = 10000;
+    let errorLogged = false;
+
+    function connect() {
+        const ws = new WebSocket(bridgeWebSocketURL);
+        window.gesekiYouTubeWebSocket = ws;
+
+        ws.onopen = () => {
+            try {
+                ws.send(JSON.stringify({ type: 'subscribe', events: ['youtube', 'status'] }));
+            } catch (e) {}
+            console.debug('[ChatRD][Geseki Bridge][YouTube] Connected successfully.');
+            errorLogged = false;
+
+            notifySuccess({
+                title: 'ChatRD YouTube (Geseki Bridge)',
+                text: ''
+            });
+
+            youTubeBridgeStatus.connected = true;
+            youTubeBridgeStatus.disconnected = false;
+            youTubeBridgeStatus.error = false;
+        };
+
+        ws.onmessage = (response) => {
+            let data;
+            try {
+                data = JSON.parse(response.data);
+            } catch (e) {
+                return;
+            }
+            handleYouTubeBridgeMessage(data);
+        };
+
+        ws.onclose = () => {
+            setTimeout(() => {
+                connect();
+            }, reconnectDelay);
+
+            if (youTubeBridgeStatus.disconnected == false) {
+                notifyError({
+                    title: 'ChatRD YouTube disconnected',
+                    text: ''
+                });
+            }
+
+            youTubeBridgeStatus.connected = false;
+            youTubeBridgeStatus.disconnected = true;
+            youTubeBridgeStatus.error = true;
+        };
+
+        ws.onerror = (error) => {
+            if (!errorLogged) {
+                console.error('[ChatRD][Geseki Bridge][YouTube] Connection error:', error);
+                if (youTubeBridgeStatus.error == false) {
+                    notifyError({
+                        title: 'ChatRD YouTube connection error',
+                        text: ''
+                    });
+                }
+                errorLogged = true;
+            }
+
+            if (ws.readyState !== WebSocket.CLOSED) {
+                ws.close();
+            }
+
+            youTubeBridgeStatus.connected = false;
+            youTubeBridgeStatus.disconnected = true;
+            youTubeBridgeStatus.error = true;
+        };
+
+        return ws;
+    }
+
+    return connect();
+}
+
+
+document.addEventListener('DOMContentLoaded', () => {
+    if (!showYoutube) return;
 
     if ((showYouTubeStatistics == true) && (showPlatformStatistics == true)) {
         document.querySelector('#statistics').insertAdjacentHTML('beforeend', youtubeStatistics);
         document.querySelector('#youtube').style.display = '';
     }
 
-    waitForStreamerBot('YouTube').then(() => {
-        registerPlatformHandlersToStreamerBot(youtubeMessageHandlers, '[ChatRD][YouTube]');
-    });
-}
+    if (youtubeService === 'streamerbot') {
+        waitForStreamerBot('YouTube').then(() => {
+            registerPlatformHandlersToStreamerBot(youtubeMessageHandlers, '[ChatRD][YouTube]');
+        });
+    } else {
+        youtubeConnection();
+    }
+});
 
 
 
@@ -150,7 +410,7 @@ async function youTubeChatMessage(data) {
     const roles = []; 
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
@@ -168,9 +428,9 @@ async function youTubeChatMessage(data) {
 
     
 
-    const youtubeStreamer = streamerInfo.get.platforms.youtube.broadcastUserName;
+    const youtubeStreamer = streamerInfo?.get?.platforms?.youtube?.broadcastUserName || youTubeBridgeState.channel || '';
 
-    if (data.message.toLowerCase().includes( youtubeStreamer.toLowerCase() )) {
+    if (youtubeStreamer && data.message.toLowerCase().includes( youtubeStreamer.toLowerCase() )) {
         classes.push('streamer-mentioned');
     }
 
@@ -192,7 +452,13 @@ async function youTubeChatMessage(data) {
     message.textContent = data.message;
     await getYouTubeEmotes(data, message);
 
-    if (showAvatar) avatar.innerHTML = `<img src="${data.user.profileImageUrl}">`; else avatar.remove();
+    if (showAvatar) {
+        const avatarImg = document.createElement('img');
+        avatarImg.src = sanitizeYouTubeAssetUrl(data.user.profileImageUrl) || 'images/youtube-default-user-pfp.jpg';
+        avatar.replaceChildren(avatarImg);
+    } else {
+        avatar.remove();
+    }
     if (showBadges) badges.innerHTML = badgeList; else badges.remove();
 
     if (data.user.isSponsor) { roles.push('sponsor'); }
@@ -278,7 +544,7 @@ async function youTubeSuperChatMessage(data) {
     const classes = ['youtube', 'superchat'];
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
@@ -297,7 +563,9 @@ async function youTubeSuperChatMessage(data) {
 
 
     action.innerHTML = tRD('youtube.superchat_action');
-    value.innerHTML = `<strong>${data.amount}</strong>`;
+    const amountEl = document.createElement('strong');
+    amountEl.textContent = data.amount || '';
+    value.replaceChildren(amountEl);
 
     message.textContent = data.message;
     await getYouTubeEmotes(data, message);
@@ -307,7 +575,7 @@ async function youTubeSuperChatMessage(data) {
 
 async function youTubeSuperStickerMessage(data) {
     
-    if (showYouTubeMemberships == false) return;
+    if (showYouTubeSuperStickers == false) return;
 
     const template = eventTemplate;
 	const clone = template.content.cloneNode(true);
@@ -329,15 +597,22 @@ async function youTubeSuperStickerMessage(data) {
     const classes = ['youtube', 'sticker'];
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
     if (isVertical) { classes.push('youtube-vertical'); }
 
     if (showYouTubeSuperStickerGif == true) {
-        youtubeStickerUrl = await getYouTubeStickerImage(data);
-        header.innerHTML = `<img src="${youtubeStickerUrl}" class="sticker">`;
+        const youtubeStickerUrl = sanitizeYouTubeAssetUrl(await getYouTubeStickerImage(data));
+        if (youtubeStickerUrl) {
+            const stickerImg = document.createElement('img');
+            stickerImg.src = youtubeStickerUrl;
+            stickerImg.className = 'sticker';
+            header.replaceChildren(stickerImg);
+        } else {
+            header.remove();
+        }
     }
     else {
         header.remove();
@@ -353,7 +628,9 @@ async function youTubeSuperStickerMessage(data) {
 
     action.innerHTML = tRD('youtube.supersticker_action');
 
-    value.innerHTML = `<strong>(${data.amount})</strong>`;
+    const amountEl = document.createElement('strong');
+    amountEl.textContent = `(${data.amount || ''})`;
+    value.replaceChildren(amountEl);
     
     message.remove();
 
@@ -386,7 +663,7 @@ async function youTubeNewSponsorMessage(data) {
     const classes = ['youtube', 'sponsor'];
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
@@ -447,7 +724,7 @@ async function youTubeGiftBombMessage(data) {
     const classes = ['youtube', 'giftbomb'];
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
@@ -501,7 +778,7 @@ async function youTubeGiftBombReceivedMessage(data) {
     const classes = ['youtube', 'giftbomb'];
 
     const verticalTags = ["vertical", "shorts"];
-    const isVertical = data.broadcast.tags.some(item =>
+    const isVertical = (data.broadcast?.tags || []).some(item =>
         verticalTags.some(target => item.toLowerCase() === target.toLowerCase())
     );
 
@@ -599,14 +876,18 @@ async function youTubeJewels(data) {
 
 
 async function youTubeUserBanned(data) {
-    chatContainer.querySelectorAll(`[data-user="${data.targetUser.id}"]:not(.event)`).forEach(element => {
-        element.parentNode.remove();
-    });
+    const rawTargetId = String(data.targetUser?.id || '');
+    const safeTargetSelector = (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+        ? CSS.escape(rawTargetId)
+        : rawTargetId.replace(/["\\]/g, '\\$&');
+    if (safeTargetSelector) {
+        chatContainer.querySelectorAll(`[data-user="${safeTargetSelector}"]:not(.event)`).forEach(element => {
+            if (element.parentNode) element.parentNode.remove();
+        });
+    }
 
 
     if (!chatField) return;
-
-    let description;
 
     const template = eventTemplate;
 	const clone = template.content.cloneNode(true);
@@ -639,11 +920,15 @@ async function youTubeUserBanned(data) {
     userLinkElement.textContent = targetUser;
     userLinkElement.title = `${targetUser} @ ${userLink}`;
 
-    description = `was timed out/banned by <strong>${data.moderator.name}</strong>.`;
-
     header.remove();
     value.remove();
-    action.innerHTML = `${description}`;
+    const modStrong = document.createElement('strong');
+    modStrong.textContent = String(data.moderator?.name || 'YouTube');
+    action.replaceChildren(
+        document.createTextNode('was timed out/banned by '),
+        modStrong,
+        document.createTextNode('.')
+    );
 
     addHiddenEventItem('youtube', clone, classes, userId, messageId);
 }
@@ -655,11 +940,13 @@ async function youTubeAddStatistics(data) {
     if (showPlatformStatistics == false || showYouTubeStatistics == false) return;
     
     const status = data.status;
-    const id = data.id;
-    const title = data.title;
+    const id = String(data.id || 'live').replace(/[^a-zA-Z0-9_-]/g, '') || 'live';
+    const title = data.title || '';
     const elementId = `youtubeStream-${id}`;
 
-    const tags = data.broadcast?.tags || data.tags;
+    const tags = Array.isArray(data.broadcast?.tags)
+        ? data.broadcast.tags
+        : (Array.isArray(data.tags) ? data.tags : []);
 
     if (status == 'live') {
 
@@ -699,7 +986,7 @@ async function youTubeAddStatistics(data) {
 
     else if (status == 'complete') {
         const streamelement = document.querySelector(`#${elementId}`);
-        streamelement.remove();
+        if (streamelement) streamelement.remove();
 
         const youtubeStreamBoxes = document.querySelectorAll('.youtube').length;
 
@@ -715,23 +1002,27 @@ async function youTubeUpdateStatistics(data) {
     
     if (showPlatformStatistics == false || showYouTubeStatistics == false) return;
     
-    const id = data.broadcast.id;
-    const viewers = formatNumber(DOMPurify.sanitize(data.concurrentViewers)) || "0";
-    const likes = formatNumber(DOMPurify.sanitize(data.likeCount)) || "0";
+    const id = String(data.broadcast?.id || 'live').replace(/[^a-zA-Z0-9_-]/g, '') || 'live';
+    const viewersRaw = Math.max(0, Number(data.concurrentViewers) || 0);
+    const likesRaw = Math.max(0, Number(data.likeCount) || 0);
+    const viewers = formatNumber(viewersRaw);
+    const likes = formatNumber(likesRaw);
 
     youTubeAddStatistics({
-        status: data.broadcast.status,
+        status: data.broadcast?.status || 'live',
         id: id,
-        title: data.broadcast.title,
-        tags: data.broadcast.tags
+        title: data.broadcast?.title || '',
+        tags: data.broadcast?.tags || []
     });
 
     const span = document.querySelector(`#statistics #youtubeStream-${id} .viewers span`);
+    if (span) {
+        span.textContent = viewers;
+        span.dataset.viewers = viewersRaw;
+    }
 
-    span.textContent = viewers;
-    span.dataset.viewers = data.concurrentViewers;
-
-    document.querySelector(`#statistics #youtubeStream-${id} .likes span`).textContent = formatNumber(likes);
+    const likesSpan = document.querySelector(`#statistics #youtubeStream-${id} .likes span`);
+    if (likesSpan) likesSpan.textContent = likes;
 
     combinedViewerStatistics();
 }
@@ -752,18 +1043,27 @@ async function youTubeUpdateStatistics(data) {
 
 
 async function getYouTubeEmotes(data, messageElement) {
-    let message = data.message;
+    let message = String(data.message || '');
     const channelId = data.broadcast?.channelId;
-    if (!channelId) return;
+    const hasInlineEmotes = Array.isArray(data.emotes) && data.emotes.length > 0;
+    if (!message || (!channelId && !hasInlineEmotes)) return;
 
-    if (youTubeCustomEmotes.length == 0) {
+    const canUseStreamerBot = typeof streamerBotClient !== 'undefined' &&
+        streamerBotClient &&
+        typeof streamerBotStatus !== 'undefined' &&
+        streamerBotStatus.connected === true &&
+        typeof streamerBotClient.getGlobals === 'function';
+
+    if (channelId && youTubeCustomEmotes.length == 0 && canUseStreamerBot) {
         streamerBotClient.getGlobals().then((getglobals) => {
-            youTubeCustomEmotes = JSON.parse(JSON.parse(getglobals.variables.chatrdytcustomemotes.value));
+            const rawVal = getglobals?.variables?.chatrdytcustomemotes?.value;
+            if (!rawVal) return;
+            youTubeCustomEmotes = JSON.parse(JSON.parse(rawVal));
             console.debug('[ChatRD][YouTube] Getting YouTube Emotes from Streamer.Bot', youTubeCustomEmotes);
-        });
+        }).catch(() => {});
     }
 
-    if (youTubeBTTVEmotes.length === 0) {
+    if (channelId && youTubeBTTVEmotes.length === 0) {
         try {
             const res = await fetch(`https://api.betterttv.net/3/cached/users/youtube/${channelId}`);
             const emoteData = await res.json();
@@ -791,7 +1091,7 @@ async function getYouTubeEmotes(data, messageElement) {
         return `https://cdn.jsdelivr.net/gh/twitter/twemoji@14.0.2/assets/72x72/${fileName}.png`;
     }
 
-    messageElement.innerHTML = '';
+    messageElement.replaceChildren();
 
     const emoteMap = new Map();
 
@@ -807,7 +1107,8 @@ async function getYouTubeEmotes(data, messageElement) {
             if (String(emote.type || "").toLowerCase() === "twemoji") {
                 emoteUrl = getTwemojiUrl(emote.name);
             }
-            if (!emoteUrl || emoteUrl.trim() === '') continue;
+            emoteUrl = sanitizeYouTubeAssetUrl(emoteUrl);
+            if (!emoteUrl) continue;
             emoteMap.set(emote.name, emoteUrl);
         }
     }
@@ -839,7 +1140,7 @@ async function getYouTubeEmotes(data, messageElement) {
             img.src = emoteMap.get(part);
             img.alt = part;
             img.className = 'emote';
-            img.onerror = () => (img.outerHTML = part);
+            img.onerror = () => img.replaceWith(document.createTextNode(part));
             messageElement.appendChild(img);
         } else {
             messageElement.appendChild(document.createTextNode(part));

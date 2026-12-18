@@ -926,33 +926,45 @@ async function loadChatInputSettingFromLocalStorage() {
     });
 }
 
-function sendTikTokChatViaGesekiBridge(message) {
+function sendChatViaGesekiBridge(platform, message) {
     if (!message || !message.trim()) return;
+    const targetPlatform = platform === 'youtube' ? 'youtube' : 'tiktok';
+    const label = targetPlatform === 'youtube' ? 'YouTube' : 'TikTok';
 
-    const ws = window.tikfinityWebSocket;
-    if (ws && ws.readyState === WebSocket.OPEN) {
+    const primaryWs = targetPlatform === 'youtube' ? window.gesekiYouTubeWebSocket : window.tikfinityWebSocket;
+    const fallbackWs = targetPlatform === 'youtube' ? window.tikfinityWebSocket : window.gesekiYouTubeWebSocket;
+    const ws = (primaryWs && primaryWs.readyState === WebSocket.OPEN)
+        ? primaryWs
+        : ((fallbackWs && fallbackWs.readyState === WebSocket.OPEN) ? fallbackWs : null);
+
+    if (ws) {
         try {
             ws.send(JSON.stringify({
                 type: 'chatbot.send',
+                platform: targetPlatform,
                 text: message,
                 priority: 10
             }));
-            console.debug('[ChatRD][Geseki Bridge] Sent TikTok chat via WebSocket:', message);
+            console.debug(`[ChatRD][Geseki Bridge] Sent ${label} chat via WebSocket:`, message);
             return;
         } catch (e) {
-            console.debug('[ChatRD][Geseki Bridge] WS send failed, fallback to HTTP:', e);
+            console.debug(`[ChatRD][Geseki Bridge] WS send failed, fallback to HTTP:`, e);
         }
     }
 
     fetch('http://127.0.0.1:47800/chatbot/send', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: message, priority: 10 })
+        body: JSON.stringify({ platform: targetPlatform, text: message, priority: 10 })
     }).then(res => res.json()).then(data => {
-        console.debug('[ChatRD][Geseki Bridge] Sent TikTok chat via HTTP:', data);
+        console.debug(`[ChatRD][Geseki Bridge] Sent ${label} chat via HTTP:`, data);
     }).catch(err => {
-        console.warn('[ChatRD][Geseki Bridge] Failed to send TikTok chat:', err);
+        console.warn(`[ChatRD][Geseki Bridge] Failed to send ${label} chat:`, err);
     });
+}
+
+function sendTikTokChatViaGesekiBridge(message) {
+    return sendChatViaGesekiBridge('tiktok', message);
 }
 
 async function pushChatInputSettings() {
@@ -999,8 +1011,11 @@ chatInputForm.addEventListener("submit", function(event) {
     const isTiktokVisible = (typeof showTiktok !== 'undefined' ? showTiktok : getURLParam("showTiktok", false));
     const isTiktokMsgs = (typeof showTikTokMessages !== 'undefined' ? showTikTokMessages : getURLParam("showTikTokMessages", true));
 
+    const useGesekiYouTube = (typeof youtubeService !== 'undefined' ? youtubeService : getURLParam("youtubeService", "geseki")) !== 'streamerbot';
+    const wantSendYouTube = (showYoutube == true && showYouTubeMessages == true && sendYouTubeMessages == true);
+
     if (showTwitch == true && showTwitchMessages == true && sendTwitchMessages == true) { chatSendPlatforms.push('twitch'); }
-    if (showYoutube == true && showYouTubeMessages == true && sendYouTubeMessages == true) { chatSendPlatforms.push('youtube'); }
+    if (wantSendYouTube && !useGesekiYouTube) { chatSendPlatforms.push('youtube'); }
     if (showKick == true && showKickMessages == true && sendKickMessages == true) { chatSendPlatforms.push('kick'); }
 
     if (chatSendPlatforms.length > 0 && streamerBotClient && typeof streamerBotClient.doAction === 'function') {
@@ -1018,8 +1033,12 @@ chatInputForm.addEventListener("submit", function(event) {
         });
     }
 
+    if (wantSendYouTube && useGesekiYouTube) {
+        sendChatViaGesekiBridge('youtube', chatInputText);
+    }
+
     if (isTiktokVisible == true && isTiktokMsgs == true && sendTikTokMessages == true) {
-        sendTikTokChatViaGesekiBridge(chatInputText);
+        sendChatViaGesekiBridge('tiktok', chatInputText);
     }
 
     chatInput.value = '';
